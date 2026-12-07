@@ -1,269 +1,195 @@
-import base64
-import numpy as np
-import cv2
-from fastapi import FastAPI, Depends, HTTPException, Security, Response
+"""HTTP entry point for the identity operator application."""
+from contextlib import asynccontextmanager
+import asyncio
+import logging
+from time import perf_counter
+from .request_limits import RequestSizeLimit
+from dataclasses import asdict
+from threading import BoundedSemaphore
+
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
-
-# Configs & Auth
-from configs.settings import get_settings
-from .auth import verify_token, verify_mtls
-from .rate_limit import check_rate_limit
-from .schemas import (
-    EnrollmentRequest, EnrollmentResponse, SearchRequest, SearchResponse,
-    VerifyRequest, IdentityListResponse, IdentitySchema,
-    OCRScanRequest, OCRScanResponse,
-)
-
-# Services
-from services.liveness.spoof_classifier import SpoofClassifier
-from services.face_processing.detector import FaceDetector
-from services.face_processing.aligner import FaceAligner
-from services.embedding.arcface_engine import ArcFaceEngine
-from services.identity_resolver.resolver import IdentityResolver
-from services.enrollment.engine import EnrollmentEngine
-from services.ocr.id_extractor import IDExtractor
-from services.matching.reranking_system import ReRankingSystem
-from services.matching.decision_engine import DecisionEngine
-from vector_cluster.shard_router import get_shard_router
-from database.connection import get_db, SessionLocal
-from database.models import UserIdentity, Embedding, AuditLog
+from sqlalchemy import func, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from configs.settings import get_settings
+from database.connection import get_db
+from database.models import DecisionRecord, FaceTemplate, OperatorSession, SystemUser, UserIdentity
+from database.encryption import get_encryption_service
+from services.matching.gallery import active_templates
+from monitoring.metrics import metrics_endpoint, record_request, REQUEST_LATENCY
+from services.identity_resolver.identifiers import canonical_id, find_identity
+from services.face_processing.capture import decode_image
+from services.ocr.id_extractor import IDExtractor
+from .auth import require_admin, require_auditor, require_operator, router as auth_router, verify_token
+from .biometrics import components, record, router as biometric_router
+from .national_id import get_registry_adapter
+from .rate_limit import check_rate_limit
+from .schemas import IdentityListResponse, OCRScanRequest, OCRScanResponse
+
 settings = get_settings()
+logger = logging.getLogger(__name__)
+@asynccontextmanager
+async def lifespan(app):
+    get_encryption_service()
+    if settings.ENV == "development":
+        from database.migrations.init_db import init_db
+        await asyncio.to_thread(init_db)
+    yield
 
-app = FastAPI(
-    title=settings.APP_NAME,
-    description="Million-Scale Biometric Identity Resolution Gateway",
-    version="1.1.0",
-    docs_url="/docs" if settings.DEBUG else None
-)
 
-# CORS
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"], 
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-# --- Service Initialization ---
-# In a real microservices mesh, these would be gRPC clients.
-# Here we instantiate them as singletons for the monolith-ish deployment.
-spoof_classifier = SpoofClassifier()
-detector = FaceDetector()
-aligner = FaceAligner()
-embedder = ArcFaceEngine()
-shard_router = get_shard_router()   # process-wide singleton — never recreates the index
-decision_engine = DecisionEngine()
-reranking_system = ReRankingSystem()
-
-# OCR extractor — lazy-loads EasyOCR on first request (does NOT block startup)
+app = FastAPI(lifespan=lifespan, title=settings.APP_NAME, version="3.0.0", docs_url="/docs" if settings.DEBUG else None,
+              redoc_url=None)
+app.add_middleware(RequestSizeLimit)
+app.add_middleware(CORSMiddleware, allow_origins=settings.CORS_ORIGINS, allow_credentials=True,
+                   allow_methods=["GET", "POST", "DELETE"], allow_headers=["Authorization", "Content-Type"],
+                   expose_headers=["X-Request-ID"])
+app.include_router(auth_router)
+app.include_router(biometric_router)
 ocr_extractor = IDExtractor()
+ocr_slot = BoundedSemaphore(1)
 
-# Helper to decode base64 images
-def decode_image(b64_string: str) -> np.ndarray:
-    try:
-        if "," in b64_string:
-            b64_string = b64_string.split(",")[1]
-        decoded_data = base64.b64decode(b64_string)
-        np_data = np.frombuffer(decoded_data, np.uint8)
-        img = cv2.imdecode(np_data, cv2.IMREAD_COLOR)
-        if img is None:
-            raise ValueError("Invalid image data")
-        return img
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Invalid image format: {str(e)}")
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(request, error):
+    # Validation errors can contain the entire submitted image or credentials.
+    return JSONResponse(status_code=422, content={"detail": [
+        {"loc": list(item["loc"]), "msg": item["msg"]} for item in error.errors()
+    ]})
+
+
+@app.middleware("http")
+async def measure_requests(request, call_next):
+    start = perf_counter()
+    response = await call_next(request)
+    route = request.scope.get("route")
+    REQUEST_LATENCY.labels(endpoint=getattr(route, "path", "unmapped")).observe(perf_counter() - start)
+    record_request(request.method, getattr(route, "path", "unmapped"), str(response.status_code))
+    return response
+
 
 @app.get("/health")
-async def health_check():
-    return {"status": "healthy", "service": "gateway", "version": "1.1.0"}
+def health():
+    return {"status": "healthy", "service": "gateway", "version": app.version}
+
 
 @app.get("/")
-async def root():
-    return {
-        "message": "Welcome to the Identity Resolution Gateway",
-        "version": "1.1.0",
-        "docs_url": "/docs",
-        "health_check": "/health"
-    }
+def root():
+    return {"service": settings.APP_NAME, "version": app.version, "health": "/health"}
 
-# --- Device/Router Probing Handlers (Fix for 404s) ---
-@app.get("/loginMsg.js")
-async def login_msg():
-    # Return empty JS or a comment to satisfy the client
-    return Response(content="// loginMsg.js", media_type="application/javascript")
 
-@app.get("/cgi/get.cgi")
-async def get_cgi(cmd: str = None):
-    # Mock response for home_login or other commands
-    if cmd == "home_login":
-        return {"status": "ok", "login": "required"}
-    return {"status": "ok"}
+def coverage(db):
+    query = select(func.count(UserIdentity.id), func.count(FaceTemplate.identity_id)).select_from(
+        UserIdentity).outerjoin(FaceTemplate).where(UserIdentity.is_active.is_(True))
+    active, available = db.execute(query).one()
+    return {"active": active, "with_template": available, "pending_review": active - available}
 
-@app.post("/boaform/admin/formTracert")
-async def form_tracert():
-    # Mock response for formTracert
-    return {"status": "ok", "message": "tracert handled"}
 
-# dependencies=[Depends(verify_token), Depends(check_rate_limit)] 
-# Auth disabled for walkthrough/dev convenience
-# dependencies=[Depends(verify_token), Depends(check_rate_limit)] 
-# Auth disabled for walkthrough/dev convenience
-# NOTE: In a real app we'd inject this as a dependency to avoid instantiating it on every module load if simpler
-enrollment_engine = EnrollmentEngine()
-
-@app.post("/enroll", response_model=EnrollmentResponse, dependencies=[Depends(check_rate_limit)])
-async def enroll_identity(request: EnrollmentRequest, db: Session = Depends(get_db)):
-    """
-    Full Enrollment Pipeline via EnrollmentEngine
-    """
-    # 1. Decode
-    image = decode_image(request.image_base64)
-
-    # 2. Delegate to Engine
+@app.get("/service-ready")
+def service_ready(db: Session = Depends(get_db)):
     try:
-        new_identity = enrollment_engine.enroll(
-            image=image,
-            national_id=request.national_id,
-            full_name=request.full_name,
-            db=db,
-            metadata=request.metadata
-        )
-    except HTTPException as he:
-        raise he
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Enrollment failed: {str(e)}")
-    
-    return {
-        "success": True, 
-        "enrollment_id": str(new_identity.id), 
-        "timestamp": new_identity.created_at
-    }
+        db.execute(select(FaceTemplate.identity_id).limit(1))
+        db.execute(select(SystemUser.id).limit(1))
+        db.execute(select(OperatorSession.id).limit(1))
+        db.execute(select(DecisionRecord.model_id).limit(1))
+    except SQLAlchemyError as exc:
+        raise HTTPException(503, "Database or schema unavailable.") from exc
+    return {"status": "ready"}
 
-# dependencies=[Depends(verify_token), Depends(check_rate_limit)]
-# Auth disabled for walkthrough/dev convenience
-@app.post("/search/identify", dependencies=[Depends(check_rate_limit)])
-async def identify_face(request: SearchRequest, db: Session = Depends(get_db)):
-    """
-    Peak Performance National Identity Intelligence System Pipeline:
-    1. Detect face -> 2. Embed -> 3. Search -> 4. Re-rank -> 5. Evaluate -> 6. Retrieve -> 7. Verify
-    """
-    # 0. Decode Input Image
-    input_image = decode_image(request.image_base64)
-    
-    # 1. Detect face
-    faces = detector.detect(input_image)
-    if not faces:
-         return {"status": "No face detected"}
-         
-    primary_face = faces[0]
-    
-    # 2. Generate embedding
-    embedding = embedder.get_embedding(input_image, face_obj=primary_face.get("_face_obj"))
-    
-    # 3. Search database (Top-K retrieval)
-    resolver = IdentityResolver(db, shard_router)
-    candidates = resolver.search_similar_faces(embedding, top_k=request.top_k)
-    
-    # 4. Re-rank candidates
-    best_match, score = reranking_system.rerank(primary_face, candidates)
 
-    # 5. Decision logic
-    evaluation = decision_engine.evaluate(score)
-    if evaluation == "NO_MATCH":
-        return {"status": "No reliable match", "confidence": score}
-
-    if evaluation == "UNCERTAIN":
-        return {
-            "status": "Uncertain",
-            "candidates": candidates
-        }
-
-    # 6. Retrieve identity
-    person_data = resolver.get_person_record(best_match["id"])
-    if not person_data:
-        return {"status": "Critical Error - Ghost Record (ID not found in identity database)"}
-
-    # 7. Final verification (optional second check via intelligence cross-reference)
-    verified = True
-
-    # Deserialize metadata_blob to return inside the photo details
-    profile_metadata = {}
-    if person_data.metadata_blob:
-        import json
+@app.get("/ready")
+def readiness(db: Session = Depends(get_db)):
+    try:
+        counts = coverage(db)
+    except SQLAlchemyError as exc:
+        raise HTTPException(503, "Database or schema unavailable.") from exc
+    if counts["pending_review"]:
+        raise HTTPException(503, "Gallery recovery pending.")
+    if counts["active"]:
         try:
-            profile_metadata = json.loads(person_data.metadata_blob.decode('utf-8'))
-        except Exception:
-            pass
+            _, embedder = components()
+            for _ in active_templates(db, embedder.engine.model_id, get_encryption_service()):
+                pass
+        except (OSError, RuntimeError, AssertionError, SQLAlchemyError) as exc:
+            raise HTTPException(503, "Gallery validation unavailable.") from exc
+    return {"status": "ready"}
 
-    return {
-        "status": "Match Found",
-        "confidence": score,
-        "verified": verified,
-        "person": {
-            "national_id": person_data.national_id,
-            "full_name": person_data.full_name,
-            "metadata": profile_metadata
-        }
-    }
+
+@app.get("/gallery/status")
+def gallery_status(db: Session = Depends(get_db), actor=Depends(require_auditor)):
+    return coverage(db)
+
+
+@app.get("/metrics", dependencies=[Depends(require_admin)])
+def metrics():
+    return metrics_endpoint()
+
 
 @app.get("/identities", response_model=IdentityListResponse)
-async def list_identities(db: Session = Depends(get_db)):
-    """
-    List all enrolled identities.
-    """
-    identities = db.query(UserIdentity).order_by(UserIdentity.created_at.desc()).all()
-    
-    # Map to schema manually or let Pydantic handle it if structure matches
-    return {
-        "success": True,
-        "identities": identities,
-        "count": len(identities)
-    }
+def list_identities(skip: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=200),
+                    search: str = Query("", max_length=200), active: bool | None = None,
+                    db: Session = Depends(get_db), actor=Depends(require_auditor)):
+    query = db.query(UserIdentity)
+    if active is not None:
+        query = query.filter(UserIdentity.is_active == active)
+    if search.strip():
+        term = "%" + search.strip() + "%"
+        query = query.filter(UserIdentity.full_name.ilike(term) | UserIdentity.national_id.ilike(term))
+    total = query.count()
+    rows = (query.outerjoin(FaceTemplate).add_columns(FaceTemplate.identity_id)
+            .order_by(UserIdentity.created_at.desc(), UserIdentity.id.desc()).offset(skip).limit(limit))
+    return {"success": True, "count": total, "identities": [
+        {"id": p.id, "national_id": p.national_id, "full_name": p.full_name, "is_active": p.is_active,
+         "created_at": p.created_at, "template_available": template_id is not None}
+        for p, template_id in rows
+    ]}
 
 
-# ---------------------------------------------------------------------------
-# OCR — Identity Document Scan
-# ---------------------------------------------------------------------------
+@app.delete("/identities/{national_id:path}")
+def deactivate(national_id: str, req: Request, db: Session = Depends(get_db), actor=Depends(require_admin)):
+    person = find_identity(db, national_id, lock=True)
+    if person is None:
+        raise HTTPException(404, "Identity was not found.")
+    if not person.is_active:
+        raise HTTPException(409, "Identity already deactivated.")
+    person.is_active = False
+    record(db, req, actor, "DEACTIVATE", "SUCCESS", person=person)
+    return {"success": True, "message": "Identity deactivated."}
 
-@app.post("/ocr/scan-id", response_model=OCRScanResponse, tags=["OCR"])
-async def scan_identity_document(request: OCRScanRequest):
-    """
-    OCR-based identity document scanner for Ethiopian Fayda National IDs.
 
-    Pipeline:
-    1. Decode base64 image
-    2. OpenCV pre-processing (denoise, CLAHE, adaptive threshold)
-    3. EasyOCR text extraction
-    4. Gemini LLM smart field extraction (if GEMINI_API_KEY is set)
-    5. Regex fallback (Fayda-specific parser) if no LLM key
+@app.get("/auth/me")
+def current_user(token=Depends(verify_token), db: Session = Depends(get_db)):
+    user = db.scalar(select(SystemUser).where(SystemUser.username == token["sub"]))
+    return {"username": user.username, "role": user.role, "display_name": user.display_name,
+            "last_login": user.last_login}
 
-    Returns structured identity fields + confidence score.
-    """
-    if not request.image_base64:
-        raise HTTPException(status_code=400, detail="image_base64 is required.")
 
+@app.get("/national-id/{national_id:path}", dependencies=[Depends(check_rate_limit)])
+async def lookup_national_id(national_id: str, db: Session = Depends(get_db), actor=Depends(require_operator)):
+    result = await get_registry_adapter(db).lookup(canonical_id(national_id))
+    if result is None:
+        raise HTTPException(404, "National ID was not found in the selected registry.")
+    return asdict(result)
+
+
+@app.post("/ocr/scan-id", response_model=OCRScanResponse, dependencies=[Depends(check_rate_limit)])
+def scan_document(request: OCRScanRequest, actor=Depends(require_operator)):
+    if not ocr_slot.acquire(blocking=False):
+        raise HTTPException(429, "Scanner is busy. Please retry.", headers={"Retry-After": "2"})
     try:
-        result = ocr_extractor.extract_from_base64(request.image_base64)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"OCR processing failed: {str(e)}")
-
-    return {
-        "success": True,
-        "message": "Document scanned successfully.",
-        "full_name": result.full_name,
-        "id_number": result.id_number,
-        "date_of_birth": result.date_of_birth,
-        "nationality": result.nationality,
-        "sex": result.sex,
-        "document_type": result.document_type,
-        "confidence_score": result.confidence_score,
-        "raw_ocr_text": result.raw_ocr_text,
-        "extraction_method": result.extraction_method,
-    }
+        result = ocr_extractor.extract(decode_image(request.image_base64))
+    finally:
+        ocr_slot.release()
+    if not result.raw_ocr_text.strip():
+        raise HTTPException(422, "No readable document text. Retake the photo or enter the ID manually.")
+    fields = asdict(result)
+    fields.pop("raw_ocr_text")
+    return {"success": True, "message": "Review the extracted fields.", **fields}
 
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    uvicorn.run(app, host="127.0.0.1", port=8000)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import List, Tuple
 
@@ -11,17 +12,19 @@ from vector_cluster.faiss_manager import FAISSManager
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
-# Singleton guard — one ShardRouter per process, so shards share the same
-# FAISSManager instances and never recreate (wipe) their indices.
+# Singleton guard — one ShardRouter per process
 # ---------------------------------------------------------------------------
 _instance: "ShardRouter | None" = None
+_instance_lock = threading.Lock()
 
 
 def get_shard_router() -> "ShardRouter":
-    """Return the process-wide singleton ShardRouter."""
+    """Return the process-wide singleton ShardRouter (thread-safe initialisation)."""
     global _instance
     if _instance is None:
-        _instance = ShardRouter()
+        with _instance_lock:
+            if _instance is None:   # double-checked locking
+                _instance = ShardRouter()
     return _instance
 
 
@@ -29,15 +32,16 @@ class ShardRouter:
     """
     Routes add / search requests to the correct FAISS shard.
 
-    Sharding strategy
-    -----------------
-    Vectors are assigned to shards by  ``user_id % NUM_SHARDS``.
-    Every shard is backed by its own ``FAISSManager`` which persists its
-    index to disk.  On startup the managers load existing indices so no
-    previously enrolled face is ever lost.
+    Thread safety:
+    - Each FAISSManager shard has its own internal RLock (added in Phase 4).
+    - ShardRouter adds a _write_lock at the router level to guarantee that
+      concurrent enrollment calls are fully serialised at the point of
+      shard selection + index write, preventing interleaved writes across shards.
+    - Read (search) is parallelised via ThreadPoolExecutor — each shard is
+      queried concurrently. This is safe because FAISSManager.search() holds
+      its own internal RLock during the read.
 
-    Search queries are **fan-out** across all shards in parallel using a
-    thread pool, and results are merged + re-ranked by cosine similarity.
+    Sharding strategy: identity_db_id % NUM_SHARDS
     """
 
     NUM_SHARDS = 3
@@ -47,23 +51,32 @@ class ShardRouter:
             f"shard_{i}": FAISSManager(index_path=f"vector_cluster/shard_{i}.faiss")
             for i in range(self.NUM_SHARDS)
         }
+        # Router-level write lock — serialises concurrent enrollments
+        self._write_lock = threading.Lock()
+
         total = sum(s.ntotal for s in self.shards.values())
-        logger.info(f"[ShardRouter] Initialised {self.NUM_SHARDS} shards. "
-                    f"Total enrolled vectors: {total}")
+        logger.info(
+            f"[ShardRouter] Initialised {self.NUM_SHARDS} shards. "
+            f"Total enrolled vectors: {total}"
+        )
 
     # ------------------------------------------------------------------
-    # Write path
+    # Write path — serialised by _write_lock
     # ------------------------------------------------------------------
 
     def route_add(self, vector: np.ndarray, user_id: int) -> None:
-        """Add a single face vector to the appropriate shard."""
+        """
+        Add a single face vector to the appropriate shard.
+        Acquires the write lock so concurrent enrollments never interleave.
+        """
         shard_key = f"shard_{user_id % self.NUM_SHARDS}"
         logger.info(f"[ShardRouter] Enrolling user_id={user_id} → {shard_key}")
-        shard = self.shards[shard_key]
-        shard.add_vectors(
-            np.atleast_2d(vector).astype("float32"),
-            np.array([user_id], dtype="int64"),
-        )
+        with self._write_lock:
+            shard = self.shards[shard_key]
+            shard.add_vectors(
+                np.atleast_2d(vector).astype("float32"),
+                np.array([user_id], dtype="int64"),
+            )
 
     # ------------------------------------------------------------------
     # Read path — parallel fan-out

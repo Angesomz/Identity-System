@@ -1,0 +1,14 @@
+.git
+.env
+**/.env
+**/.env.*
+**/*.db
+**/*.db-*
+**/*.faiss
+**/*_meta.json
+**/*.log
+server_log.txt
+**/node_modules
+**/dist
+**/__pycache__
+.pytest_cache

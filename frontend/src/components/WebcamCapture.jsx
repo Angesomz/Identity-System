@@ -1,7 +1,7 @@
 import React, { useRef, useState, useCallback } from 'react';
 import Webcam from 'react-webcam';
 import { Camera, RefreshCw, CheckCircle, XCircle } from 'lucide-react';
-import clsx from 'clsx';
+
 
 export default function WebcamCapture({ onCapture, onRetake }) {
     const webcamRef = useRef(null);
@@ -17,8 +17,6 @@ export default function WebcamCapture({ onCapture, onRetake }) {
         setImgSrc(null);
         if (onRetake) onRetake();
     };
-
-    const [scanning, setScanning] = useState(true);
 
     return (
         <div className="relative w-full aspect-video bg-black rounded-3xl overflow-hidden shadow-2xl ring-1 ring-white/10 group">

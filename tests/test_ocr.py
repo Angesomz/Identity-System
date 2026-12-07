@@ -145,41 +145,13 @@ class TestIDExtractor:
 # ─────────────────────────────────────────────────────────────────────────────
 
 @pytest.mark.integration
-class TestOCREndpoint:
-    """
-    Requires the backend to be running on localhost:8000.
-    Run with:  pytest tests/test_ocr.py -m integration -v
-    """
-    BASE_URL = "http://localhost:8000"
-
-    def test_health(self):
-        import requests
-        r = requests.get(f"{self.BASE_URL}/health", timeout=5)
-        assert r.status_code == 200
-        assert r.json()["status"] == "healthy"
-
-    def test_scan_id_success(self):
-        import requests
-        payload = {"image_base64": SAMPLE_B64}
-        r = requests.post(f"{self.BASE_URL}/ocr/scan-id", json=payload, timeout=60)
-        assert r.status_code == 200
-        data = r.json()
-        assert data["success"] is True
-        assert "confidence_score" in data
-        assert 0.0 <= data["confidence_score"] <= 1.0
-
-    def test_scan_id_missing_image(self):
-        import requests
-        r = requests.post(f"{self.BASE_URL}/ocr/scan-id", json={}, timeout=10)
-        assert r.status_code == 422  # Pydantic validation error
-
-    def test_scan_id_returns_json_structure(self):
-        import requests
-        payload = {"image_base64": SAMPLE_B64}
-        r = requests.post(f"{self.BASE_URL}/ocr/scan-id", json=payload, timeout=60)
-        data = r.json()
-        expected_keys = {
-            "success", "confidence_score", "raw_ocr_text",
-            "extraction_method", "document_type", "nationality"
-        }
-        assert expected_keys.issubset(data.keys())
+def test_scan_contract(client, monkeypatch):
+    from gateway.main import ocr_extractor
+    from services.ocr.id_extractor import OCRResult
+    monkeypatch.setattr(ocr_extractor, "extract", lambda _: OCRResult(
+        raw_ocr_text="fixture", id_number="123456789012", confidence_score=.7))
+    success = client.post("/ocr/scan-id", json={"image_base64": SAMPLE_B64})
+    assert success.status_code == 200 and success.json()["id_number"] == "123456789012"
+    assert client.post("/ocr/scan-id", json={"image_base64": "invalid"}).status_code == 400
+    monkeypatch.setattr(ocr_extractor, "extract", lambda _: OCRResult())
+    assert client.post("/ocr/scan-id", json={"image_base64": SAMPLE_B64}).status_code == 422

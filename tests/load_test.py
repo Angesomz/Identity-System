@@ -1,39 +1,25 @@
-import time
-import uuid
-import random
-from locust import HttpUser, task, between
+"""Locust workload for an isolated, provisioned gallery with a consented fixture photo."""
+import base64
+import os
+from pathlib import Path
+from locust import HttpUser, between, task
+
 
 class IdentityUser(HttpUser):
     wait_time = between(1, 2.5)
 
     def on_start(self):
-        """Authenticate and get token."""
-        # Mock authentication to get a token
-        # In a real scenario, this would call an auth endpoint
-        self.token = "mock_token" 
-        self.headers = {"Authorization": f"Bearer {self.token}"}
+        image = Path(os.environ["LOAD_PROBE_FILE"]).read_bytes()
+        self.probe = base64.b64encode(image).decode()
+        reply = self.client.post("/auth/login", json={"username": os.environ["LOAD_USERNAME"],
+                                                     "password": os.environ["LOAD_PASSWORD"]})
+        reply.raise_for_status()
+        self.client.headers["Authorization"] = "Bearer " + reply.json()["access_token"]
 
-    @task(3)
-    def search_identity(self):
-        """Simulate frequent search requests."""
-        payload = {
-            "image_base64": "base64_encoded_dummy_image_data...",
-            "top_k": 5
-        }
-        with self.client.post("/search/identify", json=payload, headers=self.headers, catch_response=True) as response:
-            if response.status_code == 200:
-                response.success()
-            else:
-                response.failure(f"Search failed with status {response.status_code}")
+    @task
+    def identify(self):
+        self.client.post("/search/identify", json={"image_base64": self.probe, "top_k": 5})
 
-    @task(1)
-    def enroll_identity(self):
-        """Simulate occasional enrollment."""
-        payload = {
-            "national_id": str(uuid.uuid4()),
-            "full_name": f"Citizen {random.randint(1000, 9999)}",
-            "image_base64": "base64_encoded_dummy_image_data..."
-        }
-        self.client.post("/enroll", json=payload, headers=self.headers)
-
-# To run: locust -f load_test.py --host=http://localhost:8000
+    @task
+    def verify(self):
+        self.client.post("/verify", json={"image_base64": self.probe, "national_id": os.environ["LOAD_CLAIM"]})

@@ -17,17 +17,9 @@ export const resizeImage = (file, maxWidth = 1920, maxHeight = 1080) => {
                 let height = img.height;
 
                 // Calculate new dimensions
-                if (width > height) {
-                    if (width > maxWidth) {
-                        height *= maxWidth / width;
-                        width = maxWidth;
-                    }
-                } else {
-                    if (height > maxHeight) {
-                        width *= maxHeight / height;
-                        height = maxHeight;
-                    }
-                }
+                const scale = Math.min(1, maxWidth / width, maxHeight / height);
+                width = Math.max(1, Math.round(width * scale));
+                height = Math.max(1, Math.round(height * scale));
 
                 // Draw to canvas
                 const canvas = document.createElement('canvas');

@@ -20,6 +20,10 @@ spec:
         envFrom:
         - secretRef:
             name: insa-secrets
+        livenessProbe:
+          httpGet: {path: /health, port: 8000}
+        readinessProbe:
+          httpGet: {path: /service-ready, port: 8000}
         resources:
           requests:
             cpu: "500m"

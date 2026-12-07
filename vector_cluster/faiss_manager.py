@@ -1,156 +1,84 @@
-import numpy as np
-import faiss
+"""Compatibility reader/writer for legacy single-process FAISS shards.
+
+Active biometric routes use the protected database gallery. The binary index
+itself is the membership authority for historical shards.
+"""
 import os
-import json
-import logging
+import threading
 from pathlib import Path
-
-logger = logging.getLogger(__name__)
-
-# Base directory is always the project root (two levels up from this file)
-_BASE_DIR = Path(__file__).resolve().parent.parent
+from tempfile import NamedTemporaryFile
+import faiss
+import numpy as np
 
 
 class FAISSManager:
-    """
-    Manages a FAISS vector index with ID support.
-    Uses IndexIDMap(IndexFlatIP) for exact cosine similarity search.
-
-    Persistence:
-    - The index is saved to disk after every write (add_vectors).
-    - An ID-map metadata file (.json) is maintained alongside the index so
-      the set of enrolled IDs survives restarts.
-    - If the .faiss file is corrupted or missing, the manager creates a fresh
-      index automatically. The .json metadata is kept in sync.
-    """
-
-    def __init__(self, dimension: int = 512, index_path: str = "vector_cluster/index.faiss"):
+    def __init__(self, dimension=512, index_path="vector_cluster/index.faiss"):
         self.dimension = dimension
-
-        # Always resolve to an absolute path relative to the project root
-        self.index_path = str(_BASE_DIR / index_path)
-        self.meta_path = self.index_path.replace(".faiss", "_meta.json")
-
-        # Ensure the directory exists
-        os.makedirs(os.path.dirname(self.index_path), exist_ok=True)
-
-        self.index: faiss.Index = None
-        self._enrolled_ids: set = set()
-
-        self._load_or_create()
-
-    # ------------------------------------------------------------------
-    # Internal helpers
-    # ------------------------------------------------------------------
-
-    def _load_or_create(self):
-        """Try to load an existing index, fall back to creating a new one."""
-        if os.path.exists(self.index_path):
-            try:
-                self.index = faiss.read_index(self.index_path)
-                logger.info(f"[FAISS] Loaded index from {self.index_path} "
-                            f"(ntotal={self.index.ntotal})")
-                self._load_metadata()
-                return
-            except Exception as exc:
-                logger.warning(f"[FAISS] Failed to load index ({exc}). "
-                               "Creating a fresh index...")
-
-        self._create_new_index()
-
-    def _create_new_index(self):
-        logger.info(f"[FAISS] Creating new IndexIDMap(IndexFlatIP) at {self.index_path}")
-        base_index = faiss.IndexFlatIP(self.dimension)
-        self.index = faiss.IndexIDMap(base_index)
-        self._enrolled_ids = set()
-
-    def _load_metadata(self):
-        """Load the set of enrolled IDs from the companion JSON file."""
-        if os.path.exists(self.meta_path):
-            try:
-                with open(self.meta_path, "r") as f:
-                    data = json.load(f)
-                self._enrolled_ids = set(data.get("enrolled_ids", []))
-                logger.info(f"[FAISS] Meta loaded: {len(self._enrolled_ids)} enrolled IDs")
-            except Exception as exc:
-                logger.warning(f"[FAISS] Could not read metadata ({exc}).")
-                self._enrolled_ids = set()
+        self.index_path = str(Path(__file__).resolve().parents[1] / index_path)
+        self._lock = threading.RLock()
+        if Path(self.index_path).is_file():
+            self.index = faiss.read_index(self.index_path)
+            if self.index.d != dimension or self.index.metric_type != faiss.METRIC_INNER_PRODUCT:
+                raise ValueError("Incompatible legacy index.")
         else:
-            self._enrolled_ids = set()
+            self.index = faiss.IndexIDMap(faiss.IndexFlatIP(dimension))
+        self._enrolled_ids = set(map(int, faiss.vector_to_array(self.index.id_map)))
+        if len(self._enrolled_ids) != self.index.ntotal:
+            raise ValueError("Duplicate labels in legacy index.")
 
-    def _save_metadata(self):
-        """Persist the enrolled ID set alongside the index file."""
+    def _persist(self, index):
+        path = Path(self.index_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(dir=path.parent, delete=False) as temp:
+            name = temp.name
         try:
-            with open(self.meta_path, "w") as f:
-                json.dump({"enrolled_ids": list(self._enrolled_ids)}, f)
-        except Exception as exc:
-            logger.error(f"[FAISS] Failed to save metadata: {exc}")
+            faiss.write_index(index, name)
+            with open(name, "rb+") as file:
+                os.fsync(file.fileno())
+            os.replace(name, path)
+        finally:
+            Path(name).unlink(missing_ok=True)
 
-    # ------------------------------------------------------------------
-    # Public API
-    # ------------------------------------------------------------------
+    def _vectors(self, value):
+        data = np.atleast_2d(value).astype("float32")
+        if data.ndim != 2 or data.shape[1] != self.dimension or not np.isfinite(data).all():
+            raise ValueError("Invalid legacy vector.")
+        if np.any(np.linalg.norm(data, axis=1) < 1e-8):
+            raise ValueError("Zero-length legacy vector.")
+        faiss.normalize_L2(data)
+        return data
 
-    def add_vectors(self, vectors: np.ndarray, ids: np.ndarray):
-        """
-        Add L2-normalised vectors with custom int64 IDs.
-
-        vectors : np.ndarray  shape (N, dim)  float32
-        ids     : np.ndarray  shape (N,)       int64
-        """
-        vectors = np.atleast_2d(vectors).astype("float32")
+    def add_vectors(self, vectors, ids):
+        vectors = self._vectors(vectors)
         ids = np.atleast_1d(ids).astype("int64")
+        if len(ids) != len(vectors) or len(set(ids)) != len(ids):
+            raise ValueError("Each vector needs one distinct label.")
+        with self._lock:
+            mask = [i not in self._enrolled_ids for i in ids]
+            if not any(mask):
+                return
+            candidate = faiss.clone_index(self.index)
+            candidate.add_with_ids(vectors[mask], ids[mask])
+            self._persist(candidate)
+            self.index = candidate
+            self._enrolled_ids.update(map(int, ids[mask]))
 
-        # Skip duplicates — re-adding the same ID would corrupt the index
-        new_mask = np.array([i not in self._enrolled_ids for i in ids])
-        if not new_mask.any():
-            logger.info("[FAISS] All IDs already enrolled; skipping add.")
-            return
-
-        vectors = vectors[new_mask]
-        ids = ids[new_mask]
-
-        # Normalise for cosine similarity (inner product of unit vectors == cosine)
-        faiss.normalize_L2(vectors)
-
-        self.index.add_with_ids(vectors, ids)
-
-        for i in ids:
-            self._enrolled_ids.add(int(i))
-
-        self.save()
-        logger.info(f"[FAISS] Added {len(ids)} vector(s). ntotal={self.index.ntotal}")
-
-    def search(self, query_vector: np.ndarray, k: int = 5):
-        """
-        Return (distances, labels) for top-k nearest neighbours.
-        Returns cosine-similarity scores in [−1, 1] (higher = better match).
-        """
-        query = np.atleast_2d(query_vector).astype("float32")
-        faiss.normalize_L2(query)
-
-        # FAISS raises if k > ntotal
-        effective_k = min(k, max(self.index.ntotal, 1))
-        distances, labels = self.index.search(query, effective_k)
-
-        return distances, labels
+    def search(self, query_vector, k=5):
+        if k < 1:
+            raise ValueError("k must be positive")
+        with self._lock:
+            return self.index.search(self._vectors(query_vector), min(k, max(1, self.index.ntotal)))
 
     def save(self):
-        """Atomically persist the index and its metadata to disk."""
-        tmp_path = self.index_path + ".tmp"
-        try:
-            faiss.write_index(self.index, tmp_path)
-            os.replace(tmp_path, self.index_path)   # atomic on most OSes
-            self._save_metadata()
-            logger.info(f"[FAISS] Index saved → {self.index_path} (ntotal={self.index.ntotal})")
-        except Exception as exc:
-            logger.error(f"[FAISS] Save failed: {exc}")
-            if os.path.exists(tmp_path):
-                os.remove(tmp_path)
+        with self._lock:
+            self._persist(self.index)
 
     @property
-    def ntotal(self) -> int:
-        return self.index.ntotal if self.index else 0
+    def ntotal(self):
+        with self._lock:
+            return self.index.ntotal
 
     @property
-    def enrolled_ids(self) -> set:
-        return set(self._enrolled_ids)
+    def enrolled_ids(self):
+        with self._lock:
+            return set(self._enrolled_ids)

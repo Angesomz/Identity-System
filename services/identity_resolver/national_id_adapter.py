@@ -1,16 +1,12 @@
+"""Legacy synchronous adapter for offline consumers."""
+import asyncio
+from dataclasses import asdict
+from database.connection import SessionLocal
+from gateway.national_id import get_registry_adapter
+
+
 class NationalIDAdapter:
-    """
-    Interface for communicating with external National ID systems.
-    """
-    def fetch_details(self, national_id: str) -> dict:
-        # Mock external system call
-        # In production this would be a secure SOAP/REST call
-        print(f"Fetching details for National ID: {national_id}")
-        return {
-            "national_id": national_id,
-            "status": "VALID",
-            "citizen_data": {
-                "dob": "1990-01-01",
-                "region": "Addis Ababa"
-            }
-        }
+    def fetch_details(self, national_id):
+        with SessionLocal() as db:
+            record = asyncio.run(get_registry_adapter(db).lookup(national_id))
+            return asdict(record) if record is not None else {}

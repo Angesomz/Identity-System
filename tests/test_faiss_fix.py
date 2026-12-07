@@ -1,27 +1,25 @@
-
-import sys
-import os
 import numpy as np
-sys.path.append(os.getcwd())
-
 from vector_cluster.faiss_manager import FAISSManager
 
-def test_search_1d():
-    print("Testing FAISSManager with 1D array...")
-    manager = FAISSManager(index_path="test_index.faiss")
-    
-    # Create a 1D vector
-    vec = np.random.rand(512).astype(np.float32)
-    
-    try:
-        distances, labels = manager.search(vec, k=1)
-        print("Success! Search returned:", distances.shape, labels.shape)
-    except Exception as e:
-        print("Failed with error:", e)
-        sys.exit(1)
-    finally:
-        if os.path.exists("test_index.faiss"):
-            os.remove("test_index.faiss")
 
-if __name__ == "__main__":
-    test_search_1d()
+def test_legacy_index_can_reopen(tmp_path):
+    path = str(tmp_path / "index.faiss")
+    manager = FAISSManager(index_path=path)
+    v = np.ones(512, dtype="float32")
+    manager.add_vectors(v, np.array([42]))
+    distances, labels = FAISSManager(index_path=path).search(v, 1)
+    assert labels[0, 0] == 42 and distances[0, 0] > .99
+
+def test_disk_failure_cannot_publish_in_memory(tmp_path, monkeypatch):
+    import faiss
+    import pytest
+    path = str(tmp_path / "index.faiss")
+    manager = FAISSManager(index_path=path)
+    original = np.ones(512, dtype="float32")
+    manager.add_vectors(original, [1])
+    def fail(*args):
+        raise OSError("simulated full disk")
+    monkeypatch.setattr(faiss, "write_index", fail)
+    with pytest.raises(OSError):
+        manager.add_vectors(original, [2])
+    assert manager.enrolled_ids == FAISSManager(index_path=path).enrolled_ids == {1}

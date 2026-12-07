@@ -1,5 +1,5 @@
 import { Link, useLocation } from 'react-router-dom';
-import { ShieldCheck, UserPlus, Search, Menu, X, ScanLine } from 'lucide-react';
+import { ShieldCheck, UserPlus, Search, Menu, X, ScanLine, Fingerprint, Database } from 'lucide-react';
 import { useState } from 'react';
 import clsx from 'clsx';
 
@@ -11,8 +11,9 @@ export default function Navbar() {
         { name: 'Dashboard', path: '/', icon: ShieldCheck },
         { name: 'Enrollment', path: '/enroll', icon: UserPlus },
         { name: 'Identify', path: '/identify', icon: Search },
+        { name: 'Verify', path: '/verify', icon: Fingerprint },
         { name: 'ID Scanner', path: '/scan-id', icon: ScanLine },
-        { name: 'Identities', path: '/identities', icon: UserPlus },
+        { name: 'Identities', path: '/identities', icon: Database },
     ];
 
     return (

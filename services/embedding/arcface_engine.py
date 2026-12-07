@@ -1,30 +1,15 @@
-
-import numpy as np
 from services.face_processing.engine import BiometricEngine
+from services.matching.gallery import unit_vector
+
 
 class ArcFaceEngine:
-    """
-    Wrapper for InsightFace embedding generation.
-    """
     def __init__(self):
         self.engine = BiometricEngine()
-        print("Initialized ArcFace Engine (InsightFace Backend)")
 
-    def get_embedding(self, face_image: np.ndarray, face_obj=None) -> np.ndarray:
-        """
-        Returns the embedding. 
-        If 'face_obj' is provided (from detector), returns its pre-computed embedding.
-        Otherwise, runs analysis on the crop (less efficient).
-        """
-        if face_obj:
-            embedding = face_obj.embedding
-        else:
-            # Fallback: re-analyze the crop (not recommended for speed)
+    def get_embedding(self, face_image, face_obj=None):
+        if face_obj is None:
             faces = self.engine.analyze_face(face_image)
-            if not faces:
-                raise ValueError("No face found in the crop for embedding")
-            embedding = faces[0].embedding
-
-        # Normalize logic is already handled by InsightFace, but ensuring unit length is good practice
-        norm = np.linalg.norm(embedding)
-        return embedding / norm
+            if len(faces) != 1:
+                raise ValueError("Exactly one face is required")
+            face_obj = faces[0]
+        return unit_vector(face_obj.embedding)

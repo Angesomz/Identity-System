@@ -1,98 +1,57 @@
-import { BrowserRouter as Router, Routes, Route, Link } from 'react-router-dom';
-import Layout from './components/Layout';
+import { useEffect, useState } from 'react';
+import { BrowserRouter, NavLink, Navigate, Route, Routes } from 'react-router-dom';
+import ErrorBoundary from './components/ErrorBoundary';
+import Dashboard from './pages/Dashboard';
 import Enrollment from './pages/Enrollment';
 import Identification from './pages/Identification';
-import Identities from './pages/Identities';
-import IDScanner from './pages/IDScanner';
-import { Shield, ArrowRight, UserPlus, ScanLine, Search } from 'lucide-react';
-import { motion } from 'framer-motion';
+import VerifyPage from './pages/VerifyPage';
+import Records from './pages/Records';
+import api, { refreshSession, setSession } from './services/api';
+import { errorMessage } from './services/useRequest';
+import './App.css';
 
-function Home() {
-  return (
-    <div className="flex flex-col items-center justify-center min-h-[80vh] text-center">
-      <motion.div
-        initial={{ scale: 0.8, opacity: 0 }}
-        animate={{ scale: 1, opacity: 1 }}
-        transition={{ duration: 0.5 }}
-        className="mb-8 p-6 bg-brand-500/10 rounded-full ring-4 ring-brand-500/20"
-      >
-        <Shield className="h-24 w-24 text-brand-400" />
-      </motion.div>
-
-      <motion.h1
-        initial={{ y: 20, opacity: 0 }}
-        animate={{ y: 0, opacity: 1 }}
-        transition={{ delay: 0.2 }}
-        className="text-5xl font-bold bg-clip-text text-transparent bg-gradient-to-r from-brand-300 to-indigo-400 mb-6"
-      >
-        INSA Identity System
-      </motion.h1>
-
-      <motion.p
-        initial={{ y: 20, opacity: 0 }}
-        animate={{ y: 0, opacity: 1 }}
-        transition={{ delay: 0.3 }}
-        className="text-xl text-gray-400 max-w-2xl mb-12"
-      >
-        Next-generation biometric identity resolution platform capable of million-scale identification with liveness detection.
-      </motion.p>
-
-      <motion.div
-        initial={{ y: 20, opacity: 0 }}
-        animate={{ y: 0, opacity: 1 }}
-        transition={{ delay: 0.4 }}
-        className="flex flex-col sm:flex-row gap-6 mb-8"
-      >
-        <Link
-          to="/enroll"
-          className="group px-8 py-4 bg-brand-600 hover:bg-brand-500 rounded-xl text-white font-bold text-lg transition-all shadow-lg hover:shadow-brand-500/30 flex items-center gap-2"
-        >
-          New Enrollment <ArrowRight className="h-5 w-5 group-hover:translate-x-1 transition-transform" />
-        </Link>
-        <Link
-          to="/identify"
-          className="group px-8 py-4 bg-dark-card hover:bg-white/10 border border-white/10 rounded-xl text-white font-bold text-lg transition-all flex items-center gap-2"
-        >
-          Live Identification <ArrowRight className="h-5 w-5 group-hover:translate-x-1 transition-transform" />
-        </Link>
-        <Link
-          to="/scan-id"
-          className="group px-8 py-4 bg-dark-card hover:bg-white/10 border border-brand-500/30 rounded-xl text-brand-300 font-bold text-lg transition-all flex items-center gap-2 hover:border-brand-500/60"
-        >
-          <ScanLine className="h-5 w-5" /> Scan Fayda ID
-        </Link>
-      </motion.div>
-
-      <motion.div
-        initial={{ y: 20, opacity: 0 }}
-        animate={{ y: 0, opacity: 1 }}
-        transition={{ delay: 0.5 }}
-      >
-        <Link
-          to="/identities"
-          className="text-gray-400 hover:text-white flex items-center gap-2 hover:underline"
-        >
-          <UserPlus className="h-4 w-4" /> View Enrolled Database
-        </Link>
-      </motion.div>
-    </div>
-  );
+export default function App() {
+    const [role, setRole] = useState(null), [starting, setStarting] = useState(true);
+    const [error, setError] = useState(''), [busy, setBusy] = useState(false);
+    useEffect(() => {
+        let active = true;
+        for (const name of ['access_token', 'refresh_token', 'role', 'display_name']) localStorage.removeItem('insa_' + name);
+        refreshSession().then(data => { if (active) setRole(data.role); })
+            .catch(e => { if (active && e.response?.status !== 401) setError(errorMessage(e)); })
+            .finally(() => { if (active) setStarting(false); });
+        const expire = () => { setRole(null); setError('Session expired. Please sign in.'); };
+        window.addEventListener('insa-session-ended', expire);
+        return () => { active = false; window.removeEventListener('insa-session-ended', expire); };
+    }, []);
+    async function login(event) {
+        event.preventDefault();
+        const fields = Object.fromEntries(new FormData(event.currentTarget));
+        setBusy(true); setError('');
+        try {
+            const { data } = await api.post('/auth/login', fields);
+            setSession(data.access_token); setRole(data.role);
+        } catch (e) { setError(errorMessage(e)); } finally { setBusy(false); }
+    }
+    async function logout() {
+        try {
+            await api.post('/auth/logout'); setSession(null); setRole(null); setError('');
+        } catch (e) { setError(errorMessage(e)); }
+    }
+    if (starting) return <main className="operator-page" role="status">Checking session…</main>;
+    if (!role) return <main className="operator-page login-panel"><h1>Operator sign-in</h1><form onSubmit={login}>
+        <label>Username<input name="username" autoComplete="username" required /></label>
+        <label>Password<input name="password" type="password" autoComplete="current-password" required /></label>
+        <button disabled={busy}>Sign in</button>{error && <p role="alert">{error}</p>}</form></main>;
+    const canOperate = role === 'admin' || role === 'operator';
+    return <ErrorBoundary><BrowserRouter><nav className="operator-nav" aria-label="Workspace">
+        <strong>INSA Identity</strong><NavLink to="/" end>Overview</NavLink>
+        {canOperate && <><NavLink to="/identify">Identify</NavLink><NavLink to="/verify">Verify</NavLink>
+        <NavLink to="/enroll">Enroll</NavLink></>}<NavLink to="/records">Records</NavLink>
+        <span>{role}</span><button onClick={logout}>Sign out</button></nav>
+        {error && <p role="alert">{error}</p>}
+        <main><Routes><Route path="/" element={<Dashboard />} />
+        {canOperate && <><Route path="/identify" element={<Identification />} /><Route path="/verify" element={<VerifyPage />} />
+        <Route path="/enroll" element={<Enrollment role={role} />} /></>}
+        <Route path="/records" element={<Records role={role} />} /><Route path="*" element={<Navigate replace to="/" />} />
+        </Routes></main></BrowserRouter></ErrorBoundary>;
 }
-
-function App() {
-  return (
-    <Router>
-      <Layout>
-        <Routes>
-          <Route path="/" element={<Home />} />
-          <Route path="/enroll" element={<Enrollment />} />
-          <Route path="/identify" element={<Identification />} />
-          <Route path="/identities" element={<Identities />} />
-          <Route path="/scan-id" element={<IDScanner />} />
-        </Routes>
-      </Layout>
-    </Router>
-  );
-}
-
-export default App;
