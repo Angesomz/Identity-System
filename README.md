@@ -1,65 +1,124 @@
 # INSA Identity System
 
-A FastAPI and React operator application for enrolling identities, verifying a claimed national ID and searching the active gallery. PostgreSQL holds the identity, protected template and audit transaction. The local FAISS shards are historical recovery evidence. The online matcher uses exact cosine comparison against the database. Each gateway instance reads the same committed templates.
+An operator workspace for enrolling a face, verifying a claimed national ID, and identifying a person in an active gallery. Operators can inspect the match score, record a review outcome, and see which records need recovery.
 
-The original project overview documents the distributed architecture and its design goals. [Original architecture and roadmap](https://github.com/Angesomz/Identity-System/blob/8ffebdf21f5850477f4e17db072b8ba35cb0fc85/README.md)
+[Architecture](#architecture) · [Screenshots](#operator-workflows) · [Local setup](#run-locally) · [Matching policy](#matching-policy) · [Evaluation](docs/evaluation.md) · [Operations and recovery](docs/operations.md)
+
+![Gallery overview showing two active demo identities, one stored template, and one record awaiting recovery.](docs/screenshots/gallery-overview.png)
+
+The overview shows why a gallery search can be unavailable while a claimed-ID verification still works. All screenshots use an isolated demo database.
+
+## Architecture
+
+The backend runs as **one FastAPI application**. Capture, enrollment, matching, and audit code share a process. SQL holds the authoritative identity-to-template binding, so every gateway instance sees committed enrollments and deactivations.
+
+```mermaid
+flowchart TD
+    UI["React operator workspace"] --> API["FastAPI gateway"]
+    subgraph Backend["Gateway process"]
+        API --> AUTH["Session and role checks"]
+        API --> CAP["Single-face capture and embedding"]
+        CAP --> ENR["Enrollment and recovery"]
+        CAP --> MATCH["Verification and identification"]
+        MATCH --> POLICY["Score and ambiguity policy"]
+        API --> DOC["Document OCR and registry lookup"]
+    end
+    AUTH --> DB[("SQL database")]
+    API --> LIMIT[("Redis rate limits")]
+    ENR --> DB
+    MATCH --> DB
+    POLICY --> AUDIT["Decision and audit records"]
+    AUDIT --> DB
+    DOC --> DB
+    DOC -.-> EXT["Optional external providers"]
+```
+
+| Design choice | What it means for an operator |
+| --- | --- |
+| Identity, encrypted template, and enrollment audit commit together | A failed enrollment cannot leave a searchable template attached to a partially saved record. |
+| Each template binds the identity key, national ID, and model fingerprint | A moved, damaged, or incompatible template stops the comparison. |
+| Verification reads one claimed record. Identification scans active records and keeps the best candidates. | A nearby face cannot satisfy someone else’s claim. An incomplete gallery blocks identification until recovery. |
+| Decisions store the operator, policy, model, scores, and request reference | A reviewer can trace a decision back to the comparison and record its disposition. |
+
+The exact gallery scan favors consistency for the current small gallery. Search cost grows with active enrollment count. Historical FAISS shards support reconciliation. A separate search service would require representative latency benchmarks and a tested way to keep its index consistent with SQL. [Original architecture and roadmap](https://github.com/Angesomz/Identity-System/blob/8ffebdf21f5850477f4e17db072b8ba35cb0fc85/README.md)
+
+## Operator workflows
+
+### Verify a claimed identity
+
+Enter the ID or extract it from a document, confirm the registry record, then submit a single-face capture. The result includes the raw cosine similarity and a reference to its audit decision. This example compares two versions of a reference image under a fictional enrollment.
+
+![Verification result card showing a verified demo claim, its similarity score, and decision reference.](docs/screenshots/verification-decision.png)
+
+### Find records that need recovery
+
+The records screen distinguishes an active identity with a stored template, an active identity awaiting recovery, and an inactive record. An administrator can open **Recover template** directly from the affected row.
+
+![Identity records page with three fictional records and a Recover template action for the active legacy record.](docs/screenshots/identity-records.png)
 
 ## Run locally
 
-Use Python 3.10 or later and Node 22. Install the backend dependencies with `python -m pip install -r requirements.txt`. Set DATABASE_URL, REDIS_URL, ENCRYPTION_KEY, SECRET_KEY and REFRESH_SECRET_KEY in the project environment. Preserve the existing encryption key when upgrading. Use a separate database and newly generated keys for development fixtures. The browser and gateway must use the same site for the HttpOnly, SameSite refresh cookie. Configure the allowed frontend origin using CORS_ORIGINS and the backend URL using VITE_API_URL.
+Use Python 3.10 and Node.js 22 to reproduce the local setup. Run backend commands from the repository root. The environment template uses SQLite for a fresh local installation. PostgreSQL is supported through `DATABASE_URL`.
 
-```text
-python -m init_system
-python -m scripts.download_model
-python -m scripts.seed_users
-python -m gateway.main
-```
+1. **Install the backend.** Create and activate a virtual environment, then install the pinned dependencies.
 
-The account seed command reads ADMIN_PASSWORD, OPERATOR_PASSWORD and AUDITOR_PASSWORD from the process environment and provisions only supplied accounts. Existing accounts are preserved. An explicit `--force` rotates supplied passwords and revokes their sessions. Supply a different high-entropy password for each role. Run `npm ci` and `npm run dev` from frontend. The default local frontend is http://localhost:5173 and the gateway is http://localhost:8000.
+   ```sh
+   python -m venv .venv
+   # PowerShell: .\.venv\Scripts\Activate.ps1
+   # Linux/macOS: source .venv/bin/activate
+   python -m pip install -r requirements.txt
+   ```
 
-## Matching and recovery
+2. **Configure the environment.** For a fresh installation, copy `.env.template` to `.env`. Set `ENCRYPTION_KEY` to a Fernet key and use two different random values for `SECRET_KEY` and `REFRESH_SECRET_KEY`. For an existing database, keep its original encryption key. [Environment template](.env.template)
 
-Enrollment commits an identity, its encrypted template and its audit evidence together. The encrypted payload binds the database identity key, national ID and detector/recognizer fingerprint. Each read validates that binding and its digest. Deactivation immediately excludes the identity from comparison. Each enrollment or recovery requires a single sufficiently large, detectable face. Image comparison alone provides no live-presence assurance. REQUIRE_LIVE_CAPTURE=true disables still-image biometric operations until a validated live-capture provider is integrated.
+   ```sh
+   python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+   python -c "import secrets; print(secrets.token_hex(32)); print(secrets.token_hex(32))"
+   ```
 
-Verification loads only the claimed active identity's approved template. Identification scans active records in one database statement, compares raw cosine similarity and evaluates the two best distinct identities even when the caller requests only one result. A missing, corrupt or incompatible active template makes whole-gallery identification unavailable. A recovered individual can be verified while the rest of the gallery is under review. Encrypted exact search is appropriate for the present small gallery. Benchmark at representative scale before adopting a separate index service.
+3. **Prepare the database, model, and account.** Set `ADMIN_PASSWORD` in the shell environment before provisioning. The seed command creates the username `insa_admin` for that password. It also supports `OPERATOR_PASSWORD` and `AUDITOR_PASSWORD` for separate roles. The initial model setup needs access to the weights.
 
-| Policy setting | Starting value | Behavior |
+   ```sh
+   python -m init_system
+   python -m scripts.download_model
+   python -m scripts.seed_users
+   python -m gateway.main
+   ```
+
+4. **Start the workspace** in a second terminal.
+
+   ```sh
+   cd frontend
+   npm ci
+   npm run dev
+   ```
+
+   [Open the operator workspace](http://localhost:5173) · [Check the local gateway](http://localhost:8000/health)
+
+## Matching policy
+
+Both workflows require exactly one sufficiently large and detectable face. Capture failures prompt a retry before scoring. For a valid capture, the defaults apply to **raw cosine similarity**.
+
+| Raw score | Claimed-ID verification | Gallery identification |
 | --- | --- | --- |
-| MATCH_THRESHOLD | 0.40 | Below this value the outcome is no match. |
-| VERIFY_ACCEPT | 0.55 | At or above this value a claimed identity passes the comparison. |
-| IDENTIFY_ACCEPT | 0.55 | Minimum top score for identification acceptance. |
-| IDENTIFY_MARGIN | 0.05 | A smaller top-two gap sends the identification to review. |
+| Below 0.40 | No match | No match |
+| 0.40 up to, but excluding, 0.55 | Manual review | Manual review |
+| 0.55 or higher | Accept the claim | Accept if the lead over the runner-up is at least 0.05, or there is only one eligible candidate. Otherwise request review. |
 
-The review threshold is inclusive. The acceptance thresholds are inclusive. Scores are raw similarities, and the defaults are provisional. Capture thresholds, false acceptance, false rejection, unknown-subject searches, demographics, devices and operator-review burden need validation with independently labeled captures. To evaluate a policy, run `python -m scripts.evaluate_matching trials.csv`. Each row represents one independent trial with columns mode (verify or identify), genuine_or_enrolled (0/1), correct_top1 (0/1 for identification), score and optional runner_up. Pass both positive and negative trials per mode. For identification use the intended gallery size and include unknown probes. The output includes denominators and manual-review counts. Keep calibration subjects disjoint from final evaluation subjects.
+The thresholds are configurable through `MATCH_THRESHOLD`, `VERIFY_ACCEPT`, `IDENTIFY_ACCEPT`, and `IDENTIFY_MARGIN`. The installed still-image pipeline does not establish live presence. Enabling `REQUIRE_LIVE_CAPTURE` blocks biometric operations until a validated provider is integrated. [Decision policy](services/matching/decision_engine.py)
 
-To run the installed model on a local face-pair dataset, use `python -m scripts.evaluate_face_pairs "PATH_TO_DATASET" --gallery-size 54`. The default split reads `test.csv` with columns `Image1`, `Image2` and `class` (`similar` or `different`). Images come from `Faces/`. Every labeled pair is counted, including captures that require a retry. The optional search simulation checks filename-derived subject groups against the pair labels, selects one usable reference image per enrolled subject in deterministic hash order, and searches with the remaining images. The script prints aggregate outcomes and keeps embeddings in memory. All thresholds come from the same policy as the gateway.
+### Measured on the supplied test split
 
-### Local Face Recognition dataset results
+Of 500 same-person verification attempts, **290 passed automatically**, 23 went to review, five scored below the review threshold, and 182 required a new capture. Of 500 different-person attempts, 358 scored no match and 142 required a new capture. The model accepted zero different-person claims in this split. [Full results, 54-person gallery simulation, and reproduction commands](docs/evaluation.md)
 
-The supplied test split contained 1,000 labeled pairs and 1,549 distinct original photos. Its filename-derived subject groups were disjoint from the training split and agreed with all supplied pair labels. The run used the installed buffalo_l detector and recognizer with model fingerprint `1f1ada9ba62bb8b8295a8ab7e5cbae2c31f50be997640a3a7a1d05bb51ca6197`, a 0.40 review threshold, 0.55 acceptance thresholds and a 0.05 identification margin.
+## Repository guide
 
-| Trial | Total | Correct accept | Wrong accept | Review | No match | Capture retry |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Same-person verification | 500 | 290 | 0 | 23 | 5 | 182 |
-| Different-person verification | 500 | 0 | 0 | 0 | 358 | 142 |
-| Search with an enrolled subject | 84 | 55 | 0 | 5 | 0 | 24 |
-| Search with an unknown subject | 1,411 | 0 | 0 | 0 | 1,152 | 259 |
-
-The search simulation used 54 dataset subjects with one usable reference each. Reference photos were excluded from the probes. In verification, 290 of 318 scorable genuine comparisons passed automatically (91.2%). Counting capture retries, 290 of all 500 genuine attempts passed (58.0%). Multiple detected faces accounted for 271 of 283 unusable distinct photos, followed by nine with no detected face and three too small or unclear. Original uploads containing multiple people should prompt a single-person recapture. Lowering the similarity threshold cannot resolve a capture rejection.
-
-These figures describe this dataset. Some photos appear in more than one pair. The test has no binding to the operational national IDs and supplies no estimate of performance for a national-scale gallery.
-
-### Upgrading an existing gallery
-
-1. Take protected, coordinated backups of PostgreSQL, the Fernet key and model weights, and make read-only copies of all shard and sidecar files. Retain the previous software version for rollback. Development startup also runs the additive bootstrap. The schema bootstrap creates face_templates, operator_sessions and biometric_decisions. It leaves old tables, photos and shards in place. Rollback after new writes requires preserving and reconciling those enrollments.
-2. Run `python -m scripts.reconcile_gallery --check-photos` from the repository root. It prints counts only. A source photo that reproduces an old digest corroborates the historical bytes. A conflicting identity binding still requires independent review. A missing digest match can also reflect model or preprocessing changes.
-3. For each independently confirmed subject, an admin chooses **Enrollment → Recover a missing template**, confirms the ID and supplies the reviewed source or a fresh capture. Recovery refuses to replace an approved template or reuse an exact template bound elsewhere. Both operator and request reference are recorded. Never retire an identity solely to make the coverage check pass.
-4. Compare the dashboard totals with the approved roster. Verify a known and an unknown subject, test ambiguous cases, and exercise restart and rollback on a copy. The gallery readiness endpoint reports pending recovery until every active record has a stored template. Individual scoring also authenticates each template. Reconfirm stored templates if model fingerprints or identity bindings change.
-
-## Operations and tests
-
-- `/health` reports process liveness. `/service-ready` checks database/schema availability, so administrators can still reach recovery workflows. `/ready` checks active coverage and validates template bindings against the running model. Authorized users can read `/gallery/status`. Administrators can read `/metrics`.
-- New browser sessions use an in-memory access token and a rotating HttpOnly refresh cookie. Production requires HTTPS, explicit signing keys, a shared Redis service, and secrets supplied outside the image. Restrict inbound traffic to the trusted ingress and configure Uvicorn's trusted proxy addresses for that deployment.
-- Prepare model weights for the intended operating environment and confirm usage rights. Optional external OCR requires both ALLOW_EXTERNAL_OCR=true and a provider key. Raw document text stays out of the API result. Validate the registry provider against its actual contract before enabling NATIONAL_REGISTRY_ADAPTER=fayda.
-- Run `python -m pytest -q` from the repository root and `npm run lint`, `npm run build` in frontend. Tests provision disposable databases and sessions. Full model/OCR tests require the local model assets. Locust is an optional separate load-test dependency. Use tests/load_test.py only against an isolated gallery, with LOAD_USERNAME, LOAD_PASSWORD, LOAD_PROBE_FILE and LOAD_CLAIM configured.
-- Docker Compose runs the API with PostgreSQL and Redis. Supply POSTGRES_PASSWORD and CONTAINER_DATABASE_URL for the Compose database and configure the gateway environment. Kubernetes requires a provisioned database, schema migration, prepared model weights, HTTPS ingress and an externally managed insa-secrets Secret. Keep the database, photos, model keys, logs and backups outside source distribution and restrict/rotate any credentials previously used from demo setups.
+| Path | Responsibility |
+| --- | --- |
+| [frontend/src](frontend/src) | React workspace, camera and upload controls, records, and review actions |
+| [gateway](gateway) | FastAPI routes, sessions, role checks, adapters, and request limits |
+| [services/face_processing](services/face_processing) · [services/embedding](services/embedding) | Capture validation, model loading, and face embeddings |
+| [services/matching](services/matching) · [services/enrollment](services/enrollment) | Template binding, exact search, threshold decisions, and enrollment |
+| [database](database) | SQL models, encryption, and additive schema migration |
+| [scripts](scripts) · [tests](tests) | Provisioning, gallery reconciliation, offline evaluation, and regression tests |
+| [deployment](deployment) · [monitoring](monitoring) | Container configuration, Kubernetes manifests, and service metrics |
